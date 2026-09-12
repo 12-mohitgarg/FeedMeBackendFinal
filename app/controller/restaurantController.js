@@ -47,6 +47,33 @@ function toRad(value) {
   return (value * Math.PI) / 180;
 }
 
+function toNumber(value, fallback) {
+  const parsed = Number(value);
+  return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function toBoolean(value, fallback = false) {
+  if (typeof value === "boolean") return value;
+  if (typeof value === "string") {
+    return ["true", "1", "yes"].includes(value.toLowerCase());
+  }
+  return fallback;
+}
+
+function normalizePriceLevel(value, fallback = 4) {
+  if (typeof value === "string") {
+    const dollars = value.match(/\$/g);
+    if (dollars?.length) return dollars.length;
+  }
+
+  return Math.min(Math.max(Math.round(toNumber(value, fallback)), 0), 4);
+}
+
+function isFastFoodPlace(place) {
+  const text = `${place.name || ""} ${(place.types || []).join(" ")}`.toLowerCase();
+  return /fast[_\s-]?food|mcdonald|burger king|kfc|subway|domino|pizza hut|taco bell|wendy|popeyes|chipotle|starbucks|dunkin/.test(text);
+}
+
 async function addrestaurant(req, res) {
   try {
 
@@ -139,21 +166,39 @@ async function getrestaurent(req, res) {
     const {
       latitude,
       longitude,
-      radius = 1200, // meters
+      radius,
       keyword = "restaurant",
-      maxDistance = 3, // kilometers
-      minRating = 3.5, // minimum Google rating
-      maxPrice = 4, // 0 = Free, 4 = Very Expensive
-      cuisine = "Indian", // default cuisine type
+      maxDistance,
+      transportMode = "walk",
+      maxDriveMinutes,
+      minRating = 3.5,
+      maxPrice,
+      priceLevels,
+      includeFastFood = false,
+      cuisine = "Indian",
     } = req.body;
 
     // Validate input
-    if (!latitude || !longitude) {
+    const requestLatitude = toNumber(latitude);
+    const requestLongitude = toNumber(longitude);
+
+    if (!Number.isFinite(requestLatitude) || !Number.isFinite(requestLongitude)) {
       return res.status(400).json({
         success: false,
         message: "Latitude and Longitude are required",
       });
     }
+
+    const maxDistanceKm = toNumber(maxDistance, 8.04672);
+    const googleRadius = Math.min(Math.round(toNumber(radius, maxDistanceKm * 1000)), 50000);
+    const minimumRating = Math.min(Math.max(toNumber(minRating, 3.5), 0), 5);
+    const maximumPrice = normalizePriceLevel(maxPrice, 4);
+    const selectedPriceLevels = Array.isArray(priceLevels)
+      ? priceLevels.map((level) => normalizePriceLevel(level)).filter((level) => level >= 0 && level <= 4)
+      : [];
+    const allowFastFood = toBoolean(includeFastFood, false);
+    const selectedTransportMode = transportMode === "drive" ? "drive" : "walk";
+    const driveMinutesLimit = toNumber(maxDriveMinutes);
 
     // Get restaurants marked as "never" (status 3) by the user
     const neverRestaurants = new Set();
@@ -181,7 +226,17 @@ async function getrestaurent(req, res) {
       });
     }
 
-    const url = `https://maps.googleapis.com/maps/api/place/nearbysearch/json?location=${latitude},${longitude}&radius=${radius}&keyword=${keyword}&key=${apiKey}`;
+    const searchKeyword = cuisine && cuisine !== "Indian" && keyword === "restaurant"
+      ? `${cuisine} restaurant`
+      : keyword;
+    const params = new URLSearchParams({
+      location: `${requestLatitude},${requestLongitude}`,
+      radius: String(googleRadius),
+      keyword: searchKeyword,
+      type: "restaurant",
+      key: apiKey,
+    });
+    const url = `https://maps.googleapis.com/maps/api/place/nearbysearch/json?${params.toString()}`;
 
     const response = await axios.get(url);
     const googleStatus = response.data.status;
@@ -215,17 +270,28 @@ async function getrestaurent(req, res) {
     for (let place of places) {
 
       const distKm = getDistanceFromLatLonInKm(
-        latitude,
-        longitude,
+        requestLatitude,
+        requestLongitude,
         place.geometry?.location?.lat,
         place.geometry?.location?.lng
       );
+      const estimatedDriveMinutes = (distKm / 35) * 60;
+      const hasGooglePriceLevel = Number.isFinite(Number(place.price_level));
+      const isAllowedPrice = selectedPriceLevels.length
+        ? !hasGooglePriceLevel || selectedPriceLevels.includes(normalizePriceLevel(place.price_level, 0))
+        : !hasGooglePriceLevel || normalizePriceLevel(place.price_level, 0) <= maximumPrice;
+      const isAllowedDriveTime = selectedTransportMode !== "drive" ||
+        !Number.isFinite(driveMinutesLimit) ||
+        estimatedDriveMinutes <= driveMinutesLimit;
+      const isAllowedFastFood = allowFastFood || !isFastFoodPlace(place);
 
       // Apply filters
       if (
-        distKm <= maxDistance &&
-        (place.rating || 0) >= minRating &&
-        (place.price_level || 0) <= maxPrice
+        distKm <= maxDistanceKm &&
+        (place.rating || 0) >= minimumRating &&
+        isAllowedPrice &&
+        isAllowedDriveTime &&
+        isAllowedFastFood
       ) {
         const [restaurant, created] = await models.Restaurant.findOrCreate({
           where: { google_place_id: place.place_id },
@@ -264,6 +330,8 @@ async function getrestaurent(req, res) {
         }
 
         restaurant.dataValues.distance_km = distKm.toFixed(2);
+        restaurant.dataValues.distance_mi = (distKm * 0.621371).toFixed(2);
+        restaurant.dataValues.estimated_drive_minutes = Math.ceil(estimatedDriveMinutes);
 
         nearbyRestaurants.push(restaurant);
       }
@@ -274,7 +342,17 @@ async function getrestaurent(req, res) {
     return res.status(200).json({
       success: true,
       message: "Restaurants fetched successfully",
-      filters: { maxDistance, minRating, maxPrice, cuisine },
+      filters: {
+        radius: googleRadius,
+        maxDistance: maxDistanceKm,
+        transportMode: selectedTransportMode,
+        maxDriveMinutes: Number.isFinite(driveMinutesLimit) ? driveMinutesLimit : null,
+        minRating: minimumRating,
+        maxPrice: maximumPrice,
+        priceLevels: selectedPriceLevels,
+        includeFastFood: allowFastFood,
+        cuisine,
+      },
       count: nearbyRestaurants.length,
       data: nearbyRestaurants,
     });
