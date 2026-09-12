@@ -173,9 +173,33 @@ async function getrestaurent(req, res) {
 
     // Google Places API
     const apiKey = process.env.GOOGLE_API_KEY;
+    if (!apiKey) {
+      return res.status(500).json({
+        success: false,
+        message: "GOOGLE_API_KEY is missing",
+        data: [],
+      });
+    }
+
     const url = `https://maps.googleapis.com/maps/api/place/nearbysearch/json?location=${latitude},${longitude}&radius=${radius}&keyword=${keyword}&key=${apiKey}`;
 
     const response = await axios.get(url);
+    const googleStatus = response.data.status;
+
+    if (googleStatus && googleStatus !== "OK" && googleStatus !== "ZERO_RESULTS") {
+      console.error("Google Places API error:", {
+        status: googleStatus,
+        error_message: response.data.error_message,
+      });
+
+      return res.status(502).json({
+        success: false,
+        message: response.data.error_message || `Google Places API returned ${googleStatus}`,
+        googleStatus,
+        data: [],
+      });
+    }
+
     const places = response.data.results || [];
 
     if (!places.length) {
@@ -200,7 +224,7 @@ async function getrestaurent(req, res) {
       // Apply filters
       if (
         distKm <= maxDistance &&
-        (place.rating || 0) <=   minRating &&
+        (place.rating || 0) >= minRating &&
         (place.price_level || 0) <= maxPrice
       ) {
         const [restaurant, created] = await models.Restaurant.findOrCreate({
